@@ -322,20 +322,25 @@ def main() -> None:
         print(f"Saved retrieved context to {CONTEXT}")
         return
 
-    code, status = run(
-        [
-            "git",
-            "status",
-            "--porcelain",
-            "--",
-            ".",
-            ":(exclude)agent.py",
-            ":(exclude)inspect_mqtt.py",
-        ]
-    )
+    allow_dirty_app = "--allow-dirty-app" in sys.argv
+    status_command = [
+        "git",
+        "status",
+        "--porcelain",
+        "--",
+        ".",
+        ":(exclude)agent.py",
+        ":(exclude)inspect_mqtt.py",
+    ]
+    if allow_dirty_app:
+        status_command.append(":(exclude)app.py")
+
+    code, status = run(status_command)
     if code != 0 or status.strip():
         print("Start with a clean Git working tree.")
         return
+    if allow_dirty_app:
+        print("Allowing existing app.py changes; other working-tree changes must be clean.")
 
     if not DATABASE.exists():
         build_knowledge()

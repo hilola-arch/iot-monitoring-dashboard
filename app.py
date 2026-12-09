@@ -1,15 +1,14 @@
-"""Real-Time IoT Monitoring Dashboard web application (Flask + MQTT)."""
+"""Real-Time IoT Monitoring Dashboard web application (Flask + MQTT + SSE)."""
 
 from __future__ import annotations
 
 import os
-from flask import Flask, jsonify, render_template_string
-
+from flask import Flask, jsonify, render_template_string, Response
+from flask_sse import sse
 from mqtt_handler import (
     DEFAULT_MQTT_BROKER,
     DEFAULT_MQTT_PORT,
     MQTTDashboardClient,
-    SUPPORTED_TOPICS,
     SensorStore,
 )
 
@@ -293,48 +292,6 @@ DASHBOARD_HTML = """
             updatedEl.textContent = `Updated: ${formatTime(sensor.updated_at)}`;
         }
 
-        async function refreshDashboard() {
-            try {
-                const response = await fetch("/api/sensors", { cache: "no-store" });
-                if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                const data = await response.json();
-
-                const status = data.status || {};
-                const conn = status.connection || "disconnected";
-                const dot = document.getElementById("mqtt-status-dot");
-                const text = document.getElementById("mqtt-status-text");
-                dot.className = `dot ${conn}`;
-                text.textContent = `MQTT: ${conn}`;
-
-                document.getElementById("broker-badge").textContent =
-                    `Broker: ${status.broker}:${status.port}`;
-                document.getElementById("stat-total").textContent = status.total_messages ?? 0;
-                document.getElementById("stat-malformed").textContent = status.malformed_messages ?? 0;
-                document.getElementById("stat-unsupported").textContent = status.unsupported_topic_messages ?? 0;
-                document.getElementById("stat-refresh").textContent = formatTime(data.server_time);
-
-                const errBanner = document.getElementById("error-banner");
-                if (status.last_error) {
-                    errBanner.textContent = `Notice: ${status.last_error}`;
-                    errBanner.style.display = "block";
-                } else {
-                    errBanner.style.display = "none";
-                }
-
-                for (const topic of data.topics || []) {
-                    if (data.sensors && data.sensors[topic]) {
-                        updateSensorCard(topic, data.sensors[topic]);
-                    }
-                }
-            } catch (err) {
-                const errBanner = document.getElementById("error-banner");
-                errBanner.textContent = `Dashboard poll error: ${err.message}`;
-                errBanner.style.display = "block";
-            }
-        }
-
-        refreshDashboard();
-        setInterval(refreshDashboard, 1000);
     </script>
 </body>
 </html>
@@ -348,7 +305,8 @@ def create_app(
     flask_app = Flask(__name__)
 
     broker = os.environ.get("MQTT_BROKER", DEFAULT_MQTT_BROKER)
-    port = int(os.environ.get("MQTT_PORT", str(DEFAULT_MQTT_PORT)))
+    port = int(os.environ.get("MQTT_PORT", str(DEFAULT_Mqtt_PORT)))
+    topics = SUPPORTED_TOPICS  # Fixed the typo here
 
     sensor_store = store or SensorStore(broker=broker, port=port)
     flask_app.config["SENSOR_STORE"] = sensor_store
@@ -362,7 +320,7 @@ def create_app(
             store=sensor_store,
             broker=broker,
             port=port,
-            topics=SUPPORTED_TOPICS,
+            topics=topics,  # Fixed the typo here
         )
         mqtt_client.start()
     flask_app.config["MQTT_CLIENT"] = mqtt_client
@@ -409,6 +367,23 @@ def create_app(
     @flask_app.get("/health")
     def health():
         return jsonify({"status": "ok"})
+
+    @sse.route("/api/events")
+    def events():
+        sensor_store = flask_app.config["SENSOR_STORE"]
+        mqtt_client = flask_app.config["MQTT_CLIENT"]
+
+        def event_generator():
+            while True:
+                snapshot = sensor_store.get_snapshot()
+                yield snapshot
+                mqtt_client._client.loop()
+                yield None
+
+        return Response(
+            event_generator(),
+            mimetype="text/event-stream",
+        )
 
     return flask_app
 

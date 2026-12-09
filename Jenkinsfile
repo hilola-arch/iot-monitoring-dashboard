@@ -11,10 +11,11 @@ pipeline {
     }
 
     environment {
-        DOCKER_CLI = '/Applications/Docker.app/Contents/Resources/bin/docker'
+        DOCKER_CLI = 'docker'
         IMAGE_NAME = 'iot-monitoring-dashboard'
         CONTAINER_NAME = 'iot-dashboard'
-        HOST_PORT = '5002'
+        HOST_PORT = '5003'
+        DOCKER_NETWORK = 'iot-ci'
         MQTT_BROKER = '192.168.232.253'
         MQTT_PORT = '1883'
     }
@@ -29,16 +30,9 @@ pipeline {
         stage('Test') {
             steps {
                 sh '''
-                    "$DOCKER_CLI" run --rm \
-                      -v "$WORKSPACE:/app:ro" \
-                      -w /app \
-                      python:3.12-slim \
-                      sh -c '
-                        pip install --no-cache-dir -r requirements.txt &&
-                        PYTHONPYCACHEPREFIX=/tmp/pycache python -m py_compile app.py mqtt_handler.py test_app.py &&
-                        python -m pytest -v -p no:cacheprovider &&
-                        python -c "from app import create_app; c = create_app(start_mqtt=False).test_client(); assert c.get(chr(47)).status_code == 200; assert c.get(chr(47) + chr(97) + chr(112) + chr(105) + chr(47) + chr(115) + chr(101) + chr(110) + chr(115) + chr(111) + chr(114) + chr(115)).status_code == 200"
-                      '
+                    "$DOCKER_CLI" build \
+                      --target test \
+                      -t "$IMAGE_NAME:test-$BUILD_NUMBER" .
                 '''
             }
         }
@@ -59,9 +53,11 @@ pipeline {
 
                     "$DOCKER_CLI" run -d \
                       --name "$CONTAINER_NAME" \
+                      --network "$DOCKER_NETWORK" \
                       -p "127.0.0.1:$HOST_PORT:5000" \
                       -e "MQTT_BROKER=$MQTT_BROKER" \
                       -e "MQTT_PORT=$MQTT_PORT" \
+                      --restart unless-stopped \
                       "$IMAGE_NAME:$BUILD_NUMBER"
                 '''
             }
@@ -78,7 +74,7 @@ pipeline {
                       --retry-all-errors \
                       --connect-timeout 5 \
                       --max-time 10 \
-                      "http://127.0.0.1:$HOST_PORT/health"
+                      "http://$CONTAINER_NAME:5000/health"
 
                     curl --fail \
                       --retry 5 \
@@ -86,7 +82,7 @@ pipeline {
                       --retry-all-errors \
                       --connect-timeout 5 \
                       --max-time 10 \
-                      "http://127.0.0.1:$HOST_PORT/api/sensors"
+                      "http://$CONTAINER_NAME:5000/api/sensors"
                 '''
             }
         }

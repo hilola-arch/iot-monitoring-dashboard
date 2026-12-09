@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
-from flask import Flask, jsonify, render_template_string, Response
-from flask_sse import sse
+import json
+import time
+from flask import Flask, Response, jsonify, render_template_string
 from mqtt_handler import (
     DEFAULT_MQTT_BROKER,
     DEFAULT_MQTT_PORT,
     MQTTDashboardClient,
+    SUPPORTED_TOPICS,
     SensorStore,
 )
 
@@ -292,6 +294,55 @@ DASHBOARD_HTML = """
             updatedEl.textContent = `Updated: ${formatTime(sensor.updated_at)}`;
         }
 
+        function renderDashboard(data) {
+            const status = data.status || {};
+            const connection = status.connection || "disconnected";
+            document.getElementById("mqtt-status-dot").className = `dot ${connection}`;
+            document.getElementById("mqtt-status-text").textContent = `MQTT: ${connection}`;
+            document.getElementById("broker-badge").textContent =
+                `Broker: ${status.broker}:${status.port}`;
+            document.getElementById("stat-total").textContent = status.total_messages ?? 0;
+            document.getElementById("stat-malformed").textContent = status.malformed_messages ?? 0;
+            document.getElementById("stat-unsupported").textContent =
+                status.unsupported_topic_messages ?? 0;
+            document.getElementById("stat-refresh").textContent = formatTime(data.server_time);
+
+            const errorBanner = document.getElementById("error-banner");
+            if (status.last_error) {
+                errorBanner.textContent = `Notice: ${status.last_error}`;
+                errorBanner.style.display = "block";
+            } else if (!eventStreamError) {
+                errorBanner.style.display = "none";
+            }
+
+            for (const topic of data.topics || []) {
+                if (data.sensors && data.sensors[topic]) {
+                    updateSensorCard(topic, data.sensors[topic]);
+                }
+            }
+        }
+
+        let eventStreamError = false;
+        const eventSource = new EventSource("/api/events");
+        eventSource.onopen = () => {
+            eventStreamError = false;
+            document.getElementById("error-banner").style.display = "none";
+        };
+        eventSource.onmessage = (event) => {
+            try {
+                renderDashboard(JSON.parse(event.data));
+            } catch (error) {
+                const errorBanner = document.getElementById("error-banner");
+                errorBanner.textContent = `Dashboard update error: ${error.message}`;
+                errorBanner.style.display = "block";
+            }
+        };
+        eventSource.onerror = () => {
+            eventStreamError = true;
+            const errorBanner = document.getElementById("error-banner");
+            errorBanner.textContent = "Dashboard event stream disconnected; reconnecting...";
+            errorBanner.style.display = "block";
+        };
     </script>
 </body>
 </html>
@@ -305,8 +356,7 @@ def create_app(
     flask_app = Flask(__name__)
 
     broker = os.environ.get("MQTT_BROKER", DEFAULT_MQTT_BROKER)
-    port = int(os.environ.get("MQTT_PORT", str(DEFAULT_Mqtt_PORT)))
-    topics = SUPPORTED_TOPICS  # Fixed the typo here
+    port = int(os.environ.get("MQTT_PORT", str(DEFAULT_MQTT_PORT)))
 
     sensor_store = store or SensorStore(broker=broker, port=port)
     flask_app.config["SENSOR_STORE"] = sensor_store
@@ -320,7 +370,7 @@ def create_app(
             store=sensor_store,
             broker=broker,
             port=port,
-            topics=topics,  # Fixed the typo here
+            topics=SUPPORTED_TOPICS,
         )
         mqtt_client.start()
     flask_app.config["MQTT_CLIENT"] = mqtt_client
@@ -368,21 +418,29 @@ def create_app(
     def health():
         return jsonify({"status": "ok"})
 
-    @sse.route("/api/events")
+    @flask_app.get("/api/events")
     def events():
-        sensor_store = flask_app.config["SENSOR_STORE"]
-        mqtt_client = flask_app.config["MQTT_CLIENT"]
-
         def event_generator():
+            previous_state = None
             while True:
                 snapshot = sensor_store.get_snapshot()
-                yield snapshot
-                mqtt_client._client.loop()
-                yield None
+                current_state = dict(snapshot)
+                current_state.pop("server_time", None)
+                serialized_state = json.dumps(current_state, sort_keys=True)
+                if serialized_state != previous_state:
+                    yield f"data: {json.dumps(snapshot, separators=(',', ':'))}\n\n"
+                    previous_state = serialized_state
+                else:
+                    yield ": keep-alive\n\n"
+                time.sleep(1)
 
         return Response(
             event_generator(),
             mimetype="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     return flask_app
